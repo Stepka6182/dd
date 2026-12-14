@@ -44,9 +44,20 @@ class Forecast
 {
     public const int Days = 30;
     public const double Spread = 35;
-    public readonly double Mean, Success, Min, Max, StdDev;
+    public readonly double Mean, Success, Min, Max, StdDev, Median, P25, P75, BestDayAvg, WorstDayAvg;
+    public readonly long[] Histogram;           // counts per bucket of monthly revenue
+    public readonly double BucketWidth;
+    public readonly double[] DailyMean;         // average revenue per calendar day across all runs
+    public readonly double[] WeeklyTotals;      // average weekly totals (4 weeks + tail)
+    public readonly int WorstRunDay, BestRunDay; // worst/best single simulated days (revenue)
+    public readonly double WorstRunTotal, BestRunTotal;
+
     public Forecast(double demand, double price, double goal, int count, Random random)
     {
+        var totals = new double[count];
+        var daySum = new double[Days];
+        double bestDay = double.MinValue, worstDay = double.MaxValue;
+        int bestDayIdx = 0, worstDayIdx = 0;
         double sum = 0, sumSq = 0;
         int hits = 0;
         double minVal = double.MaxValue, maxVal = double.MinValue;
@@ -62,8 +73,13 @@ class Forecast
                     double z = Math.Sqrt(-2 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2);
                     q = (int)Math.Round(demand + Spread * z, MidpointRounding.AwayFromZero);
                 } while (q <= 0);
-                total += q * price;
+                double rev = q * price;
+                total += rev;
+                daySum[day] += rev;
+                if (rev > bestDay) { bestDay = rev; bestDayIdx = day + 1; }
+                if (rev < worstDay) { worstDay = rev; worstDayIdx = day + 1; }
             }
+            totals[run] = total;
             sum += total;
             sumSq += total * total;
             if (total >= goal) hits++;
@@ -76,6 +92,88 @@ class Forecast
         Min = minVal;
         Max = maxVal;
         Success = 100.0 * hits / count;
+
+        var daily = new double[Days];
+        for (int day = 0; day < Days; day++) daily[day] = daySum[day] / count;
+        DailyMean = daily;
+        WeeklyTotals = new double[5];
+        for (int day = 0; day < Days; day++) WeeklyTotals[Math.Min(4, day / 7)] += DailyMean[day];
+
+        Array.Sort(totals);
+        Median = Percentile(totals, 0.50);
+        P25 = Percentile(totals, 0.25);
+        P75 = Percentile(totals, 0.75);
+        BestRunTotal = totals[count - 1];
+        WorstRunTotal = totals[0];
+        BestRunDay = bestDayIdx; WorstRunDay = worstDayIdx;
+        BestDayAvg = bestDay; WorstDayAvg = worstDay;
+
+        int buckets = Math.Min(24, Math.Max(8, (int)Math.Round(Math.Sqrt(count))));
+        BucketWidth = (Max - Min) / buckets;
+        var hist = new long[buckets];
+        for (int i = 0; i < count; i++)
+        {
+            int b = BucketWidth <= 0 ? 0 : (int)((totals[i] - Min) / BucketWidth);
+            if (b >= buckets) b = buckets - 1; if (b < 0) b = 0;
+            hist[b]++;
+        }
+        Histogram = hist;
+    }
+
+    static double Percentile(double[] sorted, double p)
+    {
+        if (sorted.Length == 0) return 0;
+        double idx = p * (sorted.Length - 1);
+        int lo = (int)Math.Floor(idx), hi = (int)Math.Ceiling(idx);
+        return lo == hi ? sorted[lo] : sorted[lo] + (idx - lo) * (sorted[hi] - sorted[lo]);
+    }
+}
+
+class HistogramView : Panel
+{
+    static string FmtMln(double v) { return (v / 1e6).ToString("N1", System.Globalization.CultureInfo.GetCultureInfo("ru-RU")) + " млн ₽"; }
+    public long[] Counts;
+    public double Lo, Hi, Marker = double.NaN;
+    public HistogramView() { DoubleBuffered = true; SetStyle(ControlStyles.ResizeRedraw, true); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Color.White);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        if (Counts == null || Counts.Length == 0 || Width < 20 || Height < 20) return;
+        int padL = 8, padR = 8, padT = 14, padB = 20;
+        int w = Width - padL - padR, h = Height - padT - padB;
+        long maxC = 1; foreach (long c in Counts) if (c > maxC) maxC = c;
+        float bw = (float)w / Counts.Length;
+        using (var fill = new SolidBrush(Color.FromArgb(60, 200, 140)))
+        using (var edge = new Pen(Color.FromArgb(20, 130, 90), 1f))
+            for (int i = 0; i < Counts.Length; i++)
+            {
+                float bh = (float)(h * (double)Counts[i] / maxC);
+                var r = new RectangleF(padL + i * bw + 1, padT + h - bh, Math.Max(1, bw - 2), bh);
+                g.FillRectangle(fill, r); g.DrawRectangle(edge, r.X, r.Y, r.Width, r.Height);
+            }
+        using (var pen = new Pen(Color.FromArgb(120, 120, 120)))
+        { g.DrawLine(pen, padL, padT + h, padL + w, padT + h); g.DrawLine(pen, padL, padT, padL, padT + h); }
+        if (!double.IsNaN(Marker) && Hi > Lo)
+        {
+            float x = padL + (float)((Marker - Lo) / (Hi - Lo)) * w;
+            using (var p = new Pen(Color.DarkRed, 1.6f))
+            {
+                p.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
+                g.DrawLine(p, x, padT - 6, x, padT + h);
+            }
+            using (var f = new Font("Times New Roman", 8f))
+            using (var br = new SolidBrush(Color.DarkRed))
+                g.DrawString("план", f, br, x + 3, padT - 12);
+        }
+        using (var f = new Font("Times New Roman", 8f))
+        using (var br = new SolidBrush(Color.FromArgb(70, 70, 70)))
+        {
+            g.DrawString(FmtMln(Lo), f, br, padL, padT + h + 2);
+            var size = g.MeasureString(FmtMln(Hi), f);
+            g.DrawString(FmtMln(Hi), f, br, Width - padR - size.Width, padT + h + 2);
+            g.DrawString("Распределение месячной выручки по прогонам", f, br, padL + 4, 1);
+        }
     }
 }
 
@@ -133,6 +231,7 @@ class RevenueWindow : Form
         int w = Math.Max(300, page.ClientSize.Width - Px(66) - 18);
         foreach (Control item in page.Controls)
         {
+            if (item is HistogramView) continue;
             item.Width = w;
             item.Margin = new Padding(0, Px(4), 0, Px(5));
             string kind = item.Tag as string;
@@ -142,6 +241,8 @@ class RevenueWindow : Form
             else if (item is PictureBox) item.Size = new Size(Px(54), Px(54));
             else if (item is Panel) { item.Width = w; }
         }
+        var histo = page.Controls.OfType<HistogramView>().FirstOrDefault();
+        if (histo != null) { histo.Width = w; histo.Height = Px(170); histo.Invalidate(); }
         page.ResumeLayout(true);
     }
 
@@ -235,7 +336,18 @@ class RevenueWindow : Form
             fields.Add(field); page.Controls.Add(field);
         }
         notice = Line("");
-        var run = ActionButton("Рассчитать прогноз", Calculate, true); AcceptButton = run;
+        var runBtn = ActionButton("Рассчитать прогноз", Calculate, true); AcceptButton = runBtn;
+        var helpBtn = new RoundButton
+        {
+            Text = "ℹ  Справка",
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(225, 245, 235),
+            ForeColor = Color.FromArgb(15, 90, 60),
+            Cursor = Cursors.Hand
+        };
+        helpBtn.FlatAppearance.MouseOverBackColor = Color.FromArgb(190, 235, 210);
+        helpBtn.Click += delegate { ShowHelp(); };
+        page.Controls.Add(helpBtn);
         Card("Как считается прогноз",
             "Модель использует нормальное распределение (Box–Muller) для ежедневного числа покупателей. " +
             "Для каждого из прогонов суммируется выручка за 30 дней: Q_день × Цена. " +
@@ -271,6 +383,62 @@ class RevenueWindow : Form
 
     static string N(double x) { return x.ToString("N2", System.Globalization.CultureInfo.GetCultureInfo("ru-RU")); }
 
+    void ShowHelp()
+    {
+        using (var dlg = new Form())
+        {
+            dlg.Text = "Справка о программе";
+            dlg.BackColor = Color.White;
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.MinimizeBox = false; dlg.MaximizeBox = false;
+            dlg.ShowInTaskbar = false;
+            try { dlg.Icon = new Icon(Asset("Revenue.ico")); } catch { }
+            int W = 470, H = 350;
+            dlg.ClientSize = new Size(W, H);
+            var title = new Label
+            {
+                Text = "Прогноз выручки — Метод Монте-Карло",
+                AutoSize = false, Dock = DockStyle.Top, Height = 46, TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Times New Roman", 13f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(15, 90, 60), BackColor = Color.FromArgb(235, 250, 242)
+            };
+            var body = new Label
+            {
+                Text =
+                    "Программа разработана студентами группы 23_ИП-491кв\n" +
+                    "\n" +
+                    "Разработал интерфейс — Мещеряков Никита\n" +
+                    "Построил математическую модель — Крупин Степан\n" +
+                    "Разработал программу — Ахмедов Тимур",
+                AutoSize = false, Dock = DockStyle.Fill,
+                Font = new Font("Times New Roman", 12f),
+                ForeColor = Color.FromArgb(22, 48, 37),
+                Padding = new Padding(24, 12, 24, 6),
+                TextAlign = ContentAlignment.TopCenter
+            };
+            var footer = new Label
+            {
+                Text = "Моделирование месячной выручки: один товар, 30 дней, случайный поток покупателей (нормальное распределение, Box–Muller).",
+                AutoSize = false, Dock = DockStyle.Bottom, Height = 54,
+                Font = new Font("Times New Roman", 9.5f),
+                ForeColor = Color.FromArgb(90, 110, 100),
+                TextAlign = ContentAlignment.TopCenter,
+                Padding = new Padding(18, 6, 18, 4)
+            };
+            var close = new RoundButton
+            {
+                Text = "Закрыть", Width = 170, Height = 40, Dock = DockStyle.Bottom,
+                FlatStyle = FlatStyle.Flat, BackColor = Color.MediumSpringGreen, Cursor = Cursors.Hand
+            };
+            close.FlatAppearance.MouseOverBackColor = Color.FromArgb(0, 227, 140);
+            close.Click += delegate { dlg.DialogResult = DialogResult.OK; };
+            dlg.Controls.Add(body); dlg.Controls.Add(footer); dlg.Controls.Add(close); dlg.Controls.Add(title);
+            dlg.AcceptButton = close; dlg.CancelButton = close;
+            dlg.ShowDialog(this);
+        }
+    }
+
     void Results()
     {
         Reset("Результаты"); AcceptButton = null;
@@ -282,22 +450,60 @@ class RevenueWindow : Form
         double pct = target > 0 ? 100.0 * difference / target : 0;
         Line("Разница между средней и плановой выручкой     " + (difference >= 0.005 ? "+" : "") + N(difference) + " ₽   (" + (pct >= 0 ? "+" : "") + N(pct) + " %)");
 
+        var histo = new HistogramView
+        {
+            Counts = result.Histogram,
+            Lo = result.Min,
+            Hi = result.Max,
+            Marker = target,
+            Margin = new Padding(0, Px(6), 0, Px(6))
+        };
+        page.Controls.Add(histo);
+
+        Line("Медиана     " + N(result.Median) + " ₽        Интерквартильный размах (25%–75%)     " + N(result.P25) + " … " + N(result.P75) + " ₽");
+
+        string weekly = "";
+        for (int wI = 0; wI < result.WeeklyTotals.Length; wI++)
+        {
+            int days = Math.Min(7, Forecast.Days - wI * 7);
+            weekly += (wI == 0 ? "" : "   |   ") + (days == 7 ? "Неделя " + (wI + 1) : "Дни " + (wI * 7 + 1) + "–" + Forecast.Days) + ": " + N(result.WeeklyTotals[wI]) + " ₽";
+        }
+
+        double riskP = 100.0 - result.Success;
         string verdict = difference >= 0
             ? "План достигается в среднем с запасом. Риск невыполнения оценивается как умеренный, если доля успешных прогонов выше 80 %."
             : "Средняя выручка ниже плановой. Рекомендуется увеличить поток покупателей, цену или пересмотреть плановый ориентир.";
         string conclusion =
             $"• Ожидаемый диапазон выручки: от {N(result.Min)} ₽ до {N(result.Max)} ₽.\n" +
-            $"• Стандартное отклонение месячной выручки: {N(result.StdDev)} ₽.\n" +
-            $"• Вероятность выполнения плана ({N(target)} ₽): {N(result.Success)} %.\n" +
+            $"• Медианная выручка: {N(result.Median)} ₽; стандартное отклонение: {N(result.StdDev)} ₽.\n" +
+            $"• Вероятность выполнения плана ({N(target)} ₽): {N(result.Success)} %. Вероятность невыполнения: {N(riskP)} %.\n" +
+            $"• «Устойчивый минимум» (квартиль 25 %): не ниже {N(result.P25)} ₽ в {N(25)} % сценариев.\n" +
             $"• {verdict}";
 
         Card("Выводы и интерпретация", conclusion, Color.FromArgb(120, 210, 170));
+        Card("Динамика по неделям (средние значения)", weekly);
+        Card("Экстремумы моделирования",
+            $"• Лучший прогон: {N(result.BestRunTotal)} ₽; худший прогон: {N(result.WorstRunTotal)} ₽.\n" +
+            $"• Максимальный дневной спрос за все прогоны: {N(result.BestDayAvg)} ₽ (день {result.BestRunDay}).\n" +
+            $"• Минимальный дневной спрос за все прогоны: {N(result.WorstDayAvg)} ₽ (день {result.WorstRunDay}).");
         Card("Детали расчёта",
             $"Средний поток: {saved[0]} чел./день; цена: {saved[1]} ₽; горизонт: 30 дней; число прогонов: {saved[3]}.\n" +
             $"Средняя дневная выручка: {N(result.Mean / Forecast.Days)} ₽.\n" +
+            $"Ширина корзины гистограммы: {N(result.BucketWidth)} ₽; корзин: {result.Histogram.Length}.\n" +
             $"Разброс потока задан стандартным отклонением {Forecast.Spread} чел./день.");
 
         ActionButton("Изменить параметры", Inputs, true);
+        var helpBack = new RoundButton
+        {
+            Text = "ℹ  Справка",
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(225, 245, 235),
+            ForeColor = Color.FromArgb(15, 90, 60),
+            Cursor = Cursors.Hand
+        };
+        helpBack.FlatAppearance.MouseOverBackColor = Color.FromArgb(190, 235, 210);
+        helpBack.Click += delegate { ShowHelp(); };
+        page.Controls.Add(helpBack);
         Ready();
     }
 }
