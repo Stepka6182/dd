@@ -185,13 +185,15 @@ class RevenueWindow : Form
     string[] saved = { "260", "610", "4500000", "1000" };
     readonly Random random = new Random();
     Label notice; Forecast result; bool busy; double target;
-    float zoom;
+    float zoom = 1f;   // must never be 0: fonts and pixel sizes depend on it (emSize > 0)
 
     string Asset(string name) { return System.IO.Path.Combine(Application.StartupPath, "..", "Components", name); }
 
     Font Face(int pts, bool bold)
     {
-        int n = (int)Math.Round(pts * zoom * 4); int key = bold ? -n : n;
+        // Guard against a zero/negative em size: before the first Fit() call zoom is still 0.
+        float z = zoom <= 0 ? 1f : zoom;
+        int n = (int)Math.Round(Math.Max(1f, pts * z) * 4); int key = bold ? -n : n;
         if (!fonts.ContainsKey(key)) fonts[key] = new Font("Times New Roman", n / 4f, bold ? FontStyle.Bold : FontStyle.Regular);
         return fonts[key];
     }
@@ -213,6 +215,7 @@ class RevenueWindow : Form
         Icon = new Icon(Asset("Revenue.ico")); page.BackColor = Color.White; page.Dock = DockStyle.Fill;
         page.AutoScroll = true; page.FlowDirection = FlowDirection.TopDown; page.WrapContents = false;
         Controls.Add(page);
+        Fit();                      // establish zoom (> 0) before any control uses Face()/Px()
         ClientSizeChanged += delegate { Fit(); };
         Inputs();
     }
@@ -225,7 +228,9 @@ class RevenueWindow : Form
 
     void Fit()
     {
-        zoom = (float)Math.Max(.85, Math.Min(2, Math.Min(ClientSize.Width / 780.0, ClientSize.Height / 690.0)));
+        // Math.Max first, so NaN/0 client sizes can never collapse zoom to 0 (Font emSize must stay > 0).
+        double fit = Math.Max(1.0, Math.Min(ClientSize.Width / 780.0, ClientSize.Height / 690.0));
+        zoom = (float)Math.Max(.85, Math.Min(2, fit));
         page.SuspendLayout();
         page.Padding = new Padding(Px(28));
         int w = Math.Max(300, page.ClientSize.Width - Px(66) - 18);
